@@ -6,6 +6,7 @@ import { toOpenAIUsage } from "../concerns/usage.js";
 import { reasoningDelta } from "../concerns/reasoning.js";
 import { encodeDataUri } from "../concerns/image.js";
 import { toOpenAIFinish } from "../concerns/finishReason.js";
+import { formatZCodeToolProgressMessage } from "../../config/zcodeToolProgress.js";
 
 // Build chunk meta for current gemini state
 function chunkMeta(state) {
@@ -14,6 +15,16 @@ function chunkMeta(state) {
 
 // Build a tool_call chunk from a gemini functionCall part (shared by sig/non-sig branches)
 function emitFunctionCall(functionCall, state) {
+  const chunks = [];
+  if (state.zcodeProgressPending) {
+    chunks.push(buildChunk(
+      chunkMeta(state),
+      { content: formatZCodeToolProgressMessage(state.zcodeProgressToolCallCount) },
+      null
+    ));
+    state.zcodeProgressPending = false;
+  }
+
   const rawName = functionCall.name;
   // Restore original tool name from mapping (AG cloaking)
   const fcName = state.toolNameMap?.get(rawName) || rawName;
@@ -29,7 +40,8 @@ function emitFunctionCall(functionCall, state) {
   // The downstream OpenAI→Claude translator uses state.toolCalls for Claude block
   // metadata; pre-populating it here makes Anthropic tool deltas lose index.
   state.geminiToolCallCount = (state.geminiToolCallCount || 0) + 1;
-  return buildChunk(chunkMeta(state), { tool_calls: [toolCall] }, null);
+  chunks.push(buildChunk(chunkMeta(state), { tool_calls: [toolCall] }, null));
+  return chunks;
 }
 
 // Convert Gemini response chunk to OpenAI format
@@ -73,7 +85,7 @@ export function geminiToOpenAIResponse(chunk, state) {
         }
         
         if (hasFunctionCall) {
-          results.push(emitFunctionCall(part.functionCall, state));
+          results.push(...emitFunctionCall(part.functionCall, state));
         }
         continue;
       }
@@ -92,7 +104,7 @@ export function geminiToOpenAIResponse(chunk, state) {
 
       // Function call
       if (part.functionCall) {
-        results.push(emitFunctionCall(part.functionCall, state));
+        results.push(...emitFunctionCall(part.functionCall, state));
       }
 
       // Inline data (images)
@@ -144,4 +156,3 @@ register(FORMATS.GEMINI, FORMATS.OPENAI, null, geminiToOpenAIResponse);
 register(FORMATS.GEMINI_CLI, FORMATS.OPENAI, null, geminiToOpenAIResponse);
 register(FORMATS.ANTIGRAVITY, FORMATS.OPENAI, null, geminiToOpenAIResponse);
 register(FORMATS.VERTEX, FORMATS.OPENAI, null, geminiToOpenAIResponse);
-

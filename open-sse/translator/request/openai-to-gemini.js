@@ -1,6 +1,7 @@
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
 import { DEFAULT_THINKING_AG_SIGNATURE, DEFAULT_THINKING_GEMINI_CLI_SIGNATURE } from "../../config/defaultThinkingSignature.js";
+import { isZCodeToolProgressMessage } from "../../config/zcodeToolProgress.js";
 import { openaiToClaudeRequestForAntigravity } from "./openai-to-claude.js";
 function generateUUID() {
   return crypto.randomUUID();
@@ -43,6 +44,190 @@ function normalizeGeminiContents(contents) {
     else out.push({ ...c, parts: [...c.parts] });
   }
   return out;
+}
+
+// Antigravity validates replayed function call turns strictly, but ZCode needs
+// access to the recent tool result in order to keep coding. Keep the latest
+// round structured, and convert a bounded set of older calls/results to plain
+// transcript text. The model can then see what it already did without trying
+// to replay dozens of function-call signatures.
+const MAX_STRUCTURED_TOOL_ROUNDS_FOR_ANTIGRAVITY = 1;
+const MAX_SUMMARIZED_TOOL_ROUNDS_FOR_ANTIGRAVITY = 12;
+const MAX_TOOL_TRANSCRIPT_CHARS_PER_ROUND = 1600;
+
+function asToolTranscriptText(value) {
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value ?? "");
+  }
+}
+
+function truncateToolTranscript(value) {
+  const text = asToolTranscriptText(value);
+  return text.length <= MAX_TOOL_TRANSCRIPT_CHARS_PER_ROUND
+    ? text
+    : `${text.slice(0, MAX_TOOL_TRANSCRIPT_CHARS_PER_ROUND)}\n[tool output truncated]`;
+}
+
+function compactCompletedOpenAIToolHistory(messages, maxStructuredToolRounds = MAX_STRUCTURED_TOOL_ROUNDS_FOR_ANTIGRAVITY) {
+  if (!Array.isArray(messages)) {
+    return { compactedMessages: messages, summarizedRounds: 0, summarizedCalls: 0 };
+  }
+
+  const toolResponses = new Map(
+    messages
+      .filter(message => message?.role === ROLE.TOOL && message.tool_call_id)
+      .map(message => [message.tool_call_id, message.content])
+  );
+  const completedRounds = messages
+    .map((message, index) => ({ message, index }))
+    .filter(({ message }) =>
+      message?.role === ROLE.ASSISTANT &&
+      Array.isArray(message.tool_calls) &&
+      message.tool_calls.length > 0 &&
+      message.tool_calls.every(toolCall => toolCall?.id && toolResponses.has(toolCall.id))
+    );
+
+  if (completedRounds.length <= maxStructuredToolRounds) {
+    return { compactedMessages: messages, summarizedRounds: 0, summarizedCalls: 0 };
+  }
+
+  const obsoleteRounds = maxStructuredToolRounds === 0
+    ? completedRounds
+    : completedRounds.slice(0, -maxStructuredToolRounds);
+  const summarizedRounds = obsoleteRounds.slice(-MAX_SUMMARIZED_TOOL_ROUNDS_FOR_ANTIGRAVITY);
+  const obsoleteAssistantIndexes = new Set(obsoleteRounds.map(({ index }) => index));
+  const obsoleteToolCallIds = new Set(
+    obsoleteRounds.flatMap(({ message }) => message.tool_calls.map(toolCall => toolCall.id))
+  );
+  const transcript = summarizedRounds.flatMap(({ message }) => message.tool_calls.map(toolCall => {
+    const name = toolCall.function?.name || "tool";
+    const args = truncateToolTranscript(toolCall.function?.arguments || "{}");
+    const result = truncateToolTranscript(toolResponses.get(toolCall.id));
+    return `Tool ${name} was already run with:\n${args}\nResult:\n${result}`;
+  }));
+
+  const compactedMessages = messages.flatMap((message, index) => {
+    if (message?.role === ROLE.TOOL && obsoleteToolCallIds.has(message.tool_call_id)) return [];
+    if (!obsoleteAssistantIndexes.has(index)) return [message];
+
+    // Retain normal assistant text; remove only the tool-call protocol fields.
+    const { tool_calls: _toolCalls, ...assistantWithoutToolCalls } = message;
+    return assistantWithoutToolCalls.content || assistantWithoutToolCalls.reasoning_content
+      ? [assistantWithoutToolCalls]
+      : [];
+  });
+
+  if (transcript.length > 0) {
+    compactedMessages.splice(0, 0, {
+      role: ROLE.USER,
+      content: `<previous_tool_activity>\nThese commands and results are historical context. Do not repeat them unless necessary.\n\n${transcript.join("\n\n---\n\n")}\n</previous_tool_activity>`,
+    });
+  }
+
+  const summarizedCalls = summarizedRounds.reduce((count, { message }) => count + message.tool_calls.length, 0);
+  if (messages.length >= 80) {
+    console.info(
+      `[AG_TOOL_HISTORY] source_messages=${messages.length} completed_rounds=${completedRounds.length} ` +
+      `summarized_rounds=${summarizedRounds.length} summarized_calls=${summarizedCalls} ` +
+      `forwarded_messages=${compactedMessages.length}`
+    );
+  }
+  return { compactedMessages, summarizedRounds: summarizedRounds.length, summarizedCalls };
+}
+
+// ZCode returns assistant text and tool_calls together in the next OpenAI
+// request. Remove only the exact progress chunk that this server injected;
+// regular assistant text associated with a tool call remains intact.
+function stripInjectedZCodeProgressFromHistory(messages) {
+  let strippedProgressMessages = 0;
+  const sanitizedMessages = (messages || []).map(message => {
+    if (
+      message?.role === ROLE.ASSISTANT &&
+      Array.isArray(message.tool_calls) &&
+      message.tool_calls.length > 0 &&
+      isZCodeToolProgressMessage(message.content)
+    ) {
+      strippedProgressMessages++;
+      return { ...message, content: null };
+    }
+    return message;
+  });
+
+  return { sanitizedMessages, strippedProgressMessages };
+}
+
+// `reasoning_content` is display-only data in the OpenAI-compatible protocol.
+// It cannot be replayed to Antigravity without the original per-response
+// thought signature, which ZCode does not send back. Replaying it with a
+// synthetic signature eventually makes Antigravity reject the request.
+function stripOpenAIReasoningForAntigravity(messages) {
+  let strippedMessages = 0;
+  const sanitizedMessages = (messages || []).map(message => {
+    if (message?.role !== ROLE.ASSISTANT) return message;
+
+    const { reasoning_content, reasoning, ...messageWithoutReasoning } = message;
+    if (reasoning_content !== undefined || reasoning !== undefined) strippedMessages++;
+    return messageWithoutReasoning;
+  });
+
+  return { sanitizedMessages, strippedMessages };
+}
+
+// Diagnostics intentionally expose only structural counts, never prompts,
+// tool arguments, tool output, account data, or authentication material.
+function logAntigravityPayloadStructure(envelope, sourceMessagesLength, strippedReasoningMessages, strippedProgressMessages, summarizedRounds, summarizedCalls) {
+  if (sourceMessagesLength < 80) return;
+
+  const contents = envelope?.request?.contents || [];
+  const seenCallNames = new Map();
+  const callIds = new Set();
+  const responseIds = new Set();
+  let callCount = 0;
+  let responseCount = 0;
+  let duplicateCallIds = 0;
+  let duplicateResponseIds = 0;
+  let responsesWithoutCall = 0;
+  let nameMismatches = 0;
+  let mixedResponseContents = 0;
+
+  for (const content of contents) {
+    const parts = Array.isArray(content?.parts) ? content.parts : [];
+    const hasResponse = parts.some(part => part?.functionResponse);
+    if (hasResponse && parts.some(part => part?.functionCall || part?.text)) mixedResponseContents++;
+
+    for (const part of parts) {
+      if (part?.functionCall) {
+        callCount++;
+        const { id, name } = part.functionCall;
+        if (callIds.has(id)) duplicateCallIds++;
+        callIds.add(id);
+        seenCallNames.set(id, name);
+      }
+      if (part?.functionResponse) {
+        responseCount++;
+        const { id, name } = part.functionResponse;
+        if (responseIds.has(id)) duplicateResponseIds++;
+        responseIds.add(id);
+        if (!seenCallNames.has(id)) responsesWithoutCall++;
+        else if (seenCallNames.get(id) !== name) nameMismatches++;
+      }
+    }
+  }
+
+  const callsWithoutResponse = [...callIds].filter(id => !responseIds.has(id)).length;
+  const roleSequence = contents.map(content => content.role === GEMINI_ROLE.MODEL ? "m" : "u").join("");
+  console.info(
+    `[AG_PAYLOAD] contents=${contents.length} roles=${roleSequence} calls=${callCount} responses=${responseCount} ` +
+    `calls_without_response=${callsWithoutResponse} responses_without_call=${responsesWithoutCall} ` +
+    `duplicate_call_ids=${duplicateCallIds} duplicate_response_ids=${duplicateResponseIds} ` +
+    `name_mismatches=${nameMismatches} mixed_response_contents=${mixedResponseContents} ` +
+    `stripped_reasoning_messages=${strippedReasoningMessages} stripped_progress_messages=${strippedProgressMessages} ` +
+    `summarized_tool_rounds=${summarizedRounds} ` +
+    `summarized_tool_calls=${summarizedCalls}`
+  );
 }
 
 // Core: Convert OpenAI request to Gemini format (base for all variants)
@@ -153,12 +338,12 @@ function openaiToGeminiBase(model, body, stream, signature = DEFAULT_THINKING_AG
           }
 
           // Check if there are actual tool responses in the next messages
-          const hasActualResponses = toolCallIds.some(fid => toolResponses[fid]);
+          const hasActualResponses = toolCallIds.some(fid => Object.hasOwn(toolResponses, fid));
 
           if (hasActualResponses) {
             const toolParts = [];
             for (const fid of toolCallIds) {
-              if (!toolResponses[fid]) continue;
+              if (!Object.hasOwn(toolResponses, fid)) continue;
 
               let name = tcID2Name[fid];
               if (!name) {
@@ -432,8 +617,28 @@ export function openaiToAntigravityRequest(model, body, stream, credentials = nu
     return wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials);
   }
 
-  const geminiCLI = openaiToGeminiCLIRequest(model, body, stream);
-  return wrapInCloudCodeEnvelope(model, geminiCLI, credentials, true);
+  const { sanitizedMessages: progressSanitizedMessages, strippedProgressMessages } = stripInjectedZCodeProgressFromHistory(
+    body.messages
+  );
+  const { compactedMessages, summarizedRounds, summarizedCalls } = compactCompletedOpenAIToolHistory(
+    progressSanitizedMessages
+  );
+  const { sanitizedMessages, strippedMessages } = stripOpenAIReasoningForAntigravity(compactedMessages);
+  const compactedBody = {
+    ...body,
+    messages: sanitizedMessages,
+  };
+  const geminiCLI = openaiToGeminiCLIRequest(model, compactedBody, stream);
+  const envelope = wrapInCloudCodeEnvelope(model, geminiCLI, credentials, true);
+  logAntigravityPayloadStructure(
+    envelope,
+    body.messages?.length || 0,
+    strippedMessages,
+    strippedProgressMessages,
+    summarizedRounds,
+    summarizedCalls
+  );
+  return envelope;
 }
 
 // Register
